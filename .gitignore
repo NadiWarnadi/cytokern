@@ -1,0 +1,44 @@
+# Rust (Cargo.lock sengaja TIDAK di-ignore karena repo memiliki binary crate)
+/target/
+**/*.rs.bk
+
+# Python / ETL
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# Database lokal & file pendamping SQLite WAL
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/*.db-journal
+data/*.sqlite
+data/*.sqlite-wal
+data/*.sqlite-shm
+data/*.sqlite-journal
+!data/schema.sql
+!data/seed/*.sql
+!data/seed/*.json
+
+# Cache unduhan mentah API & hasil ekspor eksperimen
+etl/raw/
+etl/cache/
+out/
+
+# Lingkungan & rahasia lokal (jika nanti ada API key opsional)
+.env
+.env.*
+
+# File sistem operasi & editor (Linux / Windows / macOS)
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*.tmp

@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  schema_and_etl:
+    name: SQL Schema & ETL Checks (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      # Sesuaikan tag major action bila GitHub menampilkan versi terbaru di tab Actions
+      - uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Smoke test data/schema.sql (in-memory SQLite)
+        shell: bash
+        run: |
+          python -c "
+          import pathlib, sqlite3
+          schema = pathlib.Path('data/schema.sql')
+          if not schema.exists():
+              print('data/schema.sql belum ada, dilewati.')
+          else:
+              conn = sqlite3.connect(':memory:')
+              conn.executescript(schema.read_text(encoding='utf-8'))
+              conn.execute('PRAGMA foreign_key_check;').fetchall()
+              tables = [r[0] for r in conn.execute(\"SELECT name FROM sqlite_master WHERE type='table'\")]
+              print(f'Schema OK ({len(tables)} tabel):', ', '.join(sorted(tables)))
+              conn.close()
+          "
+
+      - name: Cek sintaks skrip Python di etl/
+        shell: bash
+        run: |
+          python -c "
+          import pathlib, py_compile
+          files = list(pathlib.Path('etl').rglob('*.py')) if pathlib.Path('etl').exists() else []
+          if not files:
+              print('Belum ada file .py di etl/, dilewati.')
+          for f in files:
+              py_compile.compile(str(f), doraise=True)
+              print('OK:', f)
+          "
+
+  rust_headless:
+    name: Rust Headless (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cek ketersediaan Cargo.toml
+        id: check_cargo
+        shell: bash
+        run: |
+          if [ -f "Cargo.toml" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "Cargo.toml belum ada, langkah Rust dilewati."
+          fi
+
+      - name: Install Rust toolchain
+        if: steps.check_cargo.outputs.exists == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Format check
+        if: steps.check_cargo.outputs.exists == 'true'
+        run: cargo fmt --all -- --check
+
+      - name: Clippy check (headless crates)
+        if: steps.check_cargo.outputs.exists == 'true'
+        run: cargo clippy -p cytokern_core -p cytokern_io -p cytokern_cli --all-targets -- -D warnings
+
+      - name: Run tests (headless crates)
+        if: steps.check_cargo.outputs.exists == 'true'
+        run: cargo test -p cytokern_core -p cytokern_io -p cytokern_cli

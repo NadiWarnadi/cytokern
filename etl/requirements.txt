@@ -1,0 +1,5 @@
+# HTTP client untuk API ilmiah terbuka (PubChem, ChEBI, UniProt, Reactome, NCBI)
+requests
+
+# Parser file standar SBML (BiGG Models / BioModels)
+python-libsbml
