@@ -101,6 +101,6 @@ cargo run --release -p cytokern_app -- --db data/cytokern.db
 
 ## Lisensi & Data
 
-- **Kode sumber:** Dual-licensed di bawah **MIT OR Apache-2.0**.
+- **Kode sumber:** Berlisensi di bawah **Apache-2.0** (lihat file [`LICENSE`](LICENSE)).
 - **Dokumentasi & skenario asli:** **CC-BY-4.0**.
-- **Data pihak ketiga:** Repositori ini tidak menyimpan *dump* massal database ilmiah berlisensi ketat. Lihat `DATA_NOTICE.md` untuk aturan atribusi dan penggunaan data.
+- **Data pihak ketiga:** Repositori ini tidak menyimpan *dump* massal database ilmiah berlisensi ketat. Lihat [`DATA_NOTICE.md`](DATA_NOTICE.md) untuk aturan atribusi dan penggunaan data.
