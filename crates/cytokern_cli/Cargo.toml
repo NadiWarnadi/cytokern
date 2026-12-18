@@ -1,0 +1,11 @@
+[package]
+name = "cytokern_cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Headless CLI runner for Cytokern (Linux server, CI, and Workbench)"
+
+[dependencies]
+cytokern_core = { path = "../cytokern_core" }
+cytokern_io = { path = "../cytokern_io" }

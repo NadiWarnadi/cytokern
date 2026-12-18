@@ -1,0 +1,10 @@
+[package]
+name = "cytokern_io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "SQLite snapshot loader and data exporters for Cytokern"
+
+[dependencies]
+rusqlite = { version = "0.44.0", features = ["bundled"] }

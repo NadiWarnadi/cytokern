@@ -1,0 +1,9 @@
+[package]
+name = "cytokern_core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Data-driven systems biology simulation kernel (pure Rust, OS-agnostic)"
+
+[dependencies]
