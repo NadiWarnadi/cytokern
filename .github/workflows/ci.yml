@@ -18,10 +18,17 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     steps:
-      # Sesuaikan tag major action bila GitHub menampilkan versi terbaru di tab Actions
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.ref }}
+      - name: Checkout repository (SHA-256)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          GH_REF: ${{ github.ref }}
+        run: |
+          git init --object-format=sha256
+          git remote add origin "https://github.com/${GH_REPO}.git"
+          git fetch --no-tags --depth=1 "https://x-access-token:${GH_TOKEN}@github.com/${GH_REPO}.git" "${GH_REF}"
+          git checkout --force FETCH_HEAD
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -66,9 +73,17 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.ref }}
+      - name: Checkout repository (SHA-256)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          GH_REF: ${{ github.ref }}
+        run: |
+          git init --object-format=sha256
+          git remote add origin "https://github.com/${GH_REPO}.git"
+          git fetch --no-tags --depth=1 "https://x-access-token:${GH_TOKEN}@github.com/${GH_REPO}.git" "${GH_REF}"
+          git checkout --force FETCH_HEAD
 
       - name: Cek ketersediaan Cargo.toml
         id: check_cargo
