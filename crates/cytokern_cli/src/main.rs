@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::mem::size_of;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use cytokern_core::{
@@ -13,7 +13,7 @@ use cytokern_core::{
     StoichiometryMatrix, SubstanceProps, WATER_VISCOSITY_37C_PA_S, WallClass, compute_ph,
     estimate_diffusion_m2_s, estimate_membrane_permeability_m_s, evaluate_osmotic_status,
 };
-use cytokern_io::{ReactionRecord, SubstanceRecord};
+use cytokern_io::{InteractionRecord, OrganismRecord, ReactionRecord, SubstanceRecord};
 
 struct CliArgs {
     db_path: PathBuf,
@@ -104,6 +104,143 @@ fn format_equation(rxn: &ReactionRecord, names: &BTreeMap<&str, &str>) -> String
     format!("{} {arrow} {}", lhs.join(" + "), rhs.join(" + "))
 }
 
+fn report_organism_comparison(organisms: &[OrganismRecord], default_temp_k: f64) {
+    if organisms.is_empty() {
+        return;
+    }
+    println!("\nPerbandingan struktural lintas organisme (+10 mM zat terlarut di dalam):");
+    for org in organisms {
+        let wall = WallClass::parse_str(&org.wall_class);
+        let burst_kpa = wall.burst_pressure_pa(org.wall_thickness_nm) / 1000.0;
+        let status_text = if org.domain_class == "virus" {
+            "virion (non-sel)".to_string()
+        } else {
+            match evaluate_osmotic_status(
+                org.opt_temp_k.unwrap_or(default_temp_k),
+                300.0,
+                290.0,
+                wall,
+                org.wall_thickness_nm,
+            ) {
+                Some((_, status)) => format!("{status:?}"),
+                None => "N/A".to_string(),
+            }
+        };
+        println!(
+            "  {:<24} | {:<8} | {:<19} | {:>5.1} nm | OM={:<5} | burst≈{:>6.0} kPa | {status_text}",
+            org.display_name,
+            org.domain_class,
+            org.wall_class,
+            org.wall_thickness_nm,
+            org.has_outer_membrane,
+            burst_kpa
+        );
+    }
+}
+
+fn report_selectivity_audit(
+    db_path: &Path,
+    interactions: &[InteractionRecord],
+    organisms: &[OrganismRecord],
+    filter_ids: &[String],
+) {
+    if interactions.is_empty() {
+        return;
+    }
+
+    let filter_set: BTreeSet<&str> = filter_ids.iter().map(String::as_str).collect();
+    let shown: Vec<&InteractionRecord> = if filter_set.is_empty() {
+        interactions.iter().collect()
+    } else {
+        interactions
+            .iter()
+            .filter(|ix| filter_set.contains(ix.actor_id.as_str()))
+            .collect()
+    };
+
+    let org_map: BTreeMap<&str, &OrganismRecord> = organisms
+        .iter()
+        .map(|o| (o.organism_id.as_str(), o))
+        .collect();
+
+    println!("\nAudit selektivitas interaksi (obat/racun -> target organisme):");
+    if shown.is_empty() {
+        println!("  Tidak ada interaksi terdaftar untuk zat --include yang dipilih.");
+        return;
+    }
+
+    let actor_ids: BTreeSet<String> = shown
+        .iter()
+        .filter(|ix| ix.actor_type == "substance")
+        .map(|ix| ix.actor_id.clone())
+        .collect();
+    let actor_records: BTreeMap<String, SubstanceRecord> = if actor_ids.is_empty() {
+        BTreeMap::new()
+    } else {
+        match cytokern_io::load_active_substances_by_ids(db_path, "id", &actor_ids) {
+            Ok(set) => set
+                .substances
+                .into_iter()
+                .map(|s| (s.substance_id.clone(), s))
+                .collect(),
+            Err(_) => BTreeMap::new(),
+        }
+    };
+
+    let mut targeted_orgs: BTreeSet<&str> = BTreeSet::new();
+    for ix in &shown {
+        let org_id = ix.target_organism_id.as_deref().unwrap_or("");
+        if !org_id.is_empty() {
+            targeted_orgs.insert(org_id);
+        }
+        let org_label = org_map
+            .get(org_id)
+            .map(|o| o.display_name.as_str())
+            .unwrap_or("unlinked");
+        let ki_str = match ix.ki_or_kd_mol_m3 {
+            Some(v) => format!("{:.2} uM", v * 1000.0),
+            None => "N/A".to_string(),
+        };
+        let perm_str = match (actor_records.get(&ix.actor_id), org_map.get(org_id)) {
+            (Some(sub), Some(org)) => sub
+                .molar_mass_kg_mol
+                .map(|mw| {
+                    let p = estimate_membrane_permeability_m_s(
+                        &SubstanceProps {
+                            molar_mass_kg_mol: mw,
+                            xlogp: sub.xlogp,
+                            net_charge_ph7: sub.net_charge_ph7,
+                            osmotic_factor: sub.osmotic_factor,
+                        },
+                        MembraneContext {
+                            has_outer_membrane: org.has_outer_membrane,
+                        },
+                    );
+                    format!("P={p:.2e} m/s")
+                })
+                .unwrap_or_else(|| "P=N/A".to_string()),
+            _ => "P=N/A".to_string(),
+        };
+
+        println!(
+            "  {:<16} -> {:<22} | {:<23} | Ki/Kd={ki_str:<9} | {perm_str:<13} | {}",
+            ix.actor_display_name, org_label, ix.interaction_type, ix.confidence
+        );
+    }
+
+    let untouched: Vec<&str> = organisms
+        .iter()
+        .filter(|o| !targeted_orgs.contains(o.organism_id.as_str()))
+        .map(|o| o.display_name.as_str())
+        .collect();
+    if !untouched.is_empty() {
+        println!(
+            "  Tidak memiliki target pada interaksi di atas: {}",
+            untouched.join(", ")
+        );
+    }
+}
+
 fn report_stoichiometry_network(
     reactions: &[ReactionRecord],
     substances: &[SubstanceRecord],
@@ -162,6 +299,10 @@ fn report_stoichiometry_network(
         active_rxns.push(rxn);
     }
 
+    if active_rxns.is_empty() {
+        return;
+    }
+
     let matrix = match StoichiometryMatrix::from_reactions(species_labels.len(), &stoich_rxns) {
         Ok(m) => m,
         Err(err) => {
@@ -214,9 +355,7 @@ fn report_stoichiometry_network(
     );
     if !imbalances.is_empty() {
         imbalances.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
-        println!(
-            "  Selisih massa terbesar (top 5, biasanya beda bentuk protonasi PubChem vs BiGG):"
-        );
+        println!("  Selisih massa terbesar (top 5):");
         for &(r_idx, dm) in imbalances.iter().take(5) {
             let rxn = active_rxns[r_idx];
             println!(
@@ -271,6 +410,20 @@ fn report_stoichiometry_network(
     }
 }
 
+fn select_default_organism<'a>(
+    db_path: &Path,
+    organisms: &'a [OrganismRecord],
+) -> Option<&'a OrganismRecord> {
+    for org in organisms {
+        if let Ok(ids) = cytokern_io::load_reaction_participant_ids(db_path, Some(&org.organism_id))
+            && !ids.is_empty()
+        {
+            return Some(org);
+        }
+    }
+    organisms.first()
+}
+
 fn main() -> ExitCode {
     let args = match parse_args() {
         Ok(a) => a,
@@ -309,6 +462,13 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let interactions = match cytokern_io::load_interactions(&args.db_path, "id") {
+        Ok(list) => list,
+        Err(err) => {
+            eprintln!("Gagal memuat interaksi: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let selected_org = match args.organism_id.as_deref() {
         Some(req_id) => match organisms.iter().find(|o| o.organism_id == req_id) {
@@ -318,7 +478,7 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         },
-        None => organisms.first(),
+        None => select_default_organism(&args.db_path, &organisms),
     };
 
     let (resolved_include_ids, missing_includes) = if args.includes.is_empty() {
@@ -365,26 +525,32 @@ fn main() -> ExitCode {
         active_ids.extend(resolved_include_ids.iter().cloned());
 
         if active_ids.is_empty() {
-            eprintln!(
-                "Tidak ada zat aktif yang dipilih; hapus --no-reactions atau tambahkan --include <zat>."
-            );
-            return ExitCode::FAILURE;
-        }
-
-        let active_set =
-            match cytokern_io::load_active_substances_by_ids(&args.db_path, "id", &active_ids) {
+            if !args.include_reactions {
+                eprintln!(
+                    "Tidak ada zat aktif yang dipilih; hapus --no-reactions atau tambahkan --include <zat>."
+                );
+                return ExitCode::FAILURE;
+            }
+            (Vec::new(), BTreeMap::new(), "organisme belum punya reaksi")
+        } else {
+            let active_set = match cytokern_io::load_active_substances_by_ids(
+                &args.db_path,
+                "id",
+                &active_ids,
+            ) {
                 Ok(set) => set,
                 Err(err) => {
                     eprintln!("Gagal memuat active substance set: {err}");
                     return ExitCode::FAILURE;
                 }
             };
-        let mode = if args.include_reactions {
-            "partisipan reaksi + --include"
-        } else {
-            "hanya --include (--no-reactions)"
-        };
-        (active_set.substances, active_set.id_to_index, mode)
+            let mode = if args.include_reactions {
+                "partisipan reaksi + --include"
+            } else {
+                "hanya --include (--no-reactions)"
+            };
+            (active_set.substances, active_set.id_to_index, mode)
+        }
     };
 
     let skipped_catalog = summary.substance_count.saturating_sub(substances.len());
@@ -410,55 +576,6 @@ fn main() -> ExitCode {
         })
         .collect();
 
-    let width = 32_usize;
-    let height = 32_usize;
-    let dx_m = 500e-6 / width as f64;
-    let depth_m = 10e-6;
-    let center = (width / 2, height / 2);
-
-    let mut grid = match DiffusionGrid::new(width, height, dx_m, depth_m, d_coeffs.clone()) {
-        Ok(g) => g,
-        Err(err) => {
-            eprintln!("Gagal menginisialisasi grid difusi: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let mut initial_moles = Vec::with_capacity(substances.len());
-    for i in 0..substances.len() {
-        let _ = grid.set(i, center.0, center.1, 10.0);
-        initial_moles.push(grid.total_moles(i).unwrap_or(0.0));
-    }
-
-    let dt_s = 0.2;
-    let steps = 50_usize;
-    let mut max_substeps = 0_usize;
-    for _ in 0..steps {
-        match grid.step(dt_s) {
-            Ok(sub) => max_substeps = max_substeps.max(sub),
-            Err(err) => {
-                eprintln!("Simulasi difusi gagal: {err}");
-                return ExitCode::FAILURE;
-            }
-        }
-    }
-
-    let max_rel_err = substances
-        .iter()
-        .enumerate()
-        .map(|(i, _)| {
-            let before = initial_moles[i];
-            if before == 0.0 {
-                return 0.0;
-            }
-            let after = grid.total_moles(i).unwrap_or(0.0);
-            (after - before).abs() / before
-        })
-        .fold(0.0_f64, f64::max);
-
-    let grid_bytes = (substances.len() * width * height + width * height) * size_of::<f64>();
-    let grid_kb = grid_bytes as f64 / 1024.0;
-
     let transporter_count = reactions.iter().filter(|r| is_transporter(r)).count();
     let enzyme_count = reactions.len().saturating_sub(transporter_count);
     let kinetic_ready_count = reactions
@@ -472,8 +589,12 @@ fn main() -> ExitCode {
     println!("Database       : {}", args.db_path.display());
     println!("Schema version : {}", summary.schema_version);
     println!(
-        "Katalog        : {} organisme, {} senyawa, {} protein, {} gen",
-        summary.organism_count, summary.substance_count, summary.protein_count, summary.gene_count
+        "Katalog        : {} organisme, {} senyawa, {} protein, {} gen, {} interaksi",
+        summary.organism_count,
+        summary.substance_count,
+        summary.protein_count,
+        summary.gene_count,
+        summary.interaction_count
     );
     println!(
         "Active set     : {} zat dimuat ({skipped_catalog} zat katalog tidak dialokasikan; {missing_mass} tanpa massa molar) [{active_mode}]",
@@ -484,116 +605,165 @@ fn main() -> ExitCode {
         summary.reaction_count
     );
     println!("Sanity pH      : {ph_check:.2}");
-    println!(
-        "Difusi 2D      : {width}x{height} sel, dx={:.2} um, t={:.1} s, max_substeps/tick={max_substeps}, buffer={grid_kb:.1} KiB",
-        dx_m * 1e6,
-        dt_s * steps as f64
-    );
-    println!("Galat massa    : {max_rel_err:.3e} (batas kontrak < 1.000e-9)");
 
-    if let Some(org) = selected_org {
-        let wall = WallClass::parse_str(&org.wall_class);
-        let membrane = MembraneContext {
-            has_outer_membrane: org.has_outer_membrane,
+    if !substances.is_empty() {
+        let width = 32_usize;
+        let height = 32_usize;
+        let dx_m = 500e-6 / width as f64;
+        let depth_m = 10e-6;
+        let center = (width / 2, height / 2);
+
+        let mut grid = match DiffusionGrid::new(width, height, dx_m, depth_m, d_coeffs.clone()) {
+            Ok(g) => g,
+            Err(err) => {
+                eprintln!("Gagal menginisialisasi grid difusi: {err}");
+                return ExitCode::FAILURE;
+            }
         };
-        let osm_eval = evaluate_osmotic_status(
-            org.opt_temp_k.unwrap_or(temp_k),
-            300.0,
-            290.0,
-            wall,
-            org.wall_thickness_nm,
-        );
 
-        println!(
-            "\nUji membran & osmosis (dinamis dari data {}):",
-            org.display_name
-        );
-        println!(
-            "  Dinding: {} ({:.1} nm) | outer_membrane={} | burst≈{:.0} kPa",
-            org.wall_class,
-            org.wall_thickness_nm,
-            org.has_outer_membrane,
-            wall.burst_pressure_pa(org.wall_thickness_nm) / 1000.0
-        );
-        if let Some((dp, status)) = osm_eval {
-            println!(
-                "  Delta Pi (+10 mM di dalam) = {:.1} kPa -> {status:?}",
-                dp / 1000.0
-            );
+        let mut initial_moles = Vec::with_capacity(substances.len());
+        for i in 0..substances.len() {
+            let _ = grid.set(i, center.0, center.1, 10.0);
+            initial_moles.push(grid.total_moles(i).unwrap_or(0.0));
         }
 
-        if !resolved_include_ids.is_empty() {
-            let mut printed = BTreeSet::new();
-            println!("  Zat tambahan (--include):");
-            for sid in &resolved_include_ids {
-                if !printed.insert(sid.as_str()) {
-                    continue;
+        let dt_s = 0.2;
+        let steps = 50_usize;
+        let mut max_substeps = 0_usize;
+        for _ in 0..steps {
+            match grid.step(dt_s) {
+                Ok(sub) => max_substeps = max_substeps.max(sub),
+                Err(err) => {
+                    eprintln!("Simulasi difusi gagal: {err}");
+                    return ExitCode::FAILURE;
                 }
-                let Some(&idx) = id_to_index.get(sid) else {
-                    continue;
-                };
-                let s = &substances[idx];
-                let mw = s.molar_mass_kg_mol.unwrap_or(0.0);
-                let p = s
-                    .molar_mass_kg_mol
-                    .map(|m| {
-                        estimate_membrane_permeability_m_s(
-                            &SubstanceProps {
-                                molar_mass_kg_mol: m,
-                                xlogp: s.xlogp,
-                                net_charge_ph7: s.net_charge_ph7,
-                                osmotic_factor: s.osmotic_factor,
-                            },
-                            membrane,
-                        )
-                    })
-                    .unwrap_or(0.0);
-                let c_center = grid.get(idx, center.0, center.1).unwrap_or(0.0);
+            }
+        }
+
+        let max_rel_err = substances
+            .iter()
+            .enumerate()
+            .map(|(i, _)| {
+                let before = initial_moles[i];
+                if before == 0.0 {
+                    return 0.0;
+                }
+                let after = grid.total_moles(i).unwrap_or(0.0);
+                (after - before).abs() / before
+            })
+            .fold(0.0_f64, f64::max);
+
+        let grid_bytes = (substances.len() * width * height + width * height) * size_of::<f64>();
+        let grid_kb = grid_bytes as f64 / 1024.0;
+        println!(
+            "Difusi 2D      : {width}x{height} sel, dx={:.2} um, t={:.1} s, max_substeps/tick={max_substeps}, buffer={grid_kb:.1} KiB",
+            dx_m * 1e6,
+            dt_s * steps as f64
+        );
+        println!("Galat massa    : {max_rel_err:.3e} (batas kontrak < 1.000e-9)");
+
+        if let Some(org) = selected_org {
+            let wall = WallClass::parse_str(&org.wall_class);
+            let membrane = MembraneContext {
+                has_outer_membrane: org.has_outer_membrane,
+            };
+            let osm_eval = evaluate_osmotic_status(
+                org.opt_temp_k.unwrap_or(temp_k),
+                300.0,
+                290.0,
+                wall,
+                org.wall_thickness_nm,
+            );
+
+            println!(
+                "\nUji membran & osmosis (dinamis dari data {}):",
+                org.display_name
+            );
+            println!(
+                "  Dinding: {} ({:.1} nm) | outer_membrane={} | burst≈{:.0} kPa",
+                org.wall_class,
+                org.wall_thickness_nm,
+                org.has_outer_membrane,
+                wall.burst_pressure_pa(org.wall_thickness_nm) / 1000.0
+            );
+            if let Some((dp, status)) = osm_eval {
                 println!(
-                    "    {:<24} | M={mw:.5} kg/mol | D={:.3e} m^2/s | q={:+} | P={p:.3e} m/s | pusat={c_center:.4} mM",
-                    s.display_name, d_coeffs[idx], s.net_charge_ph7
+                    "  Delta Pi (+10 mM di dalam) = {:.1} kPa -> {status:?}",
+                    dp / 1000.0
+                );
+            }
+
+            if !resolved_include_ids.is_empty() {
+                let mut printed = BTreeSet::new();
+                println!("  Zat tambahan (--include):");
+                for sid in &resolved_include_ids {
+                    if !printed.insert(sid.as_str()) {
+                        continue;
+                    }
+                    let Some(&idx) = id_to_index.get(sid) else {
+                        continue;
+                    };
+                    let s = &substances[idx];
+                    let mw = s.molar_mass_kg_mol.unwrap_or(0.0);
+                    let p = s
+                        .molar_mass_kg_mol
+                        .map(|m| {
+                            estimate_membrane_permeability_m_s(
+                                &SubstanceProps {
+                                    molar_mass_kg_mol: m,
+                                    xlogp: s.xlogp,
+                                    net_charge_ph7: s.net_charge_ph7,
+                                    osmotic_factor: s.osmotic_factor,
+                                },
+                                membrane,
+                            )
+                        })
+                        .unwrap_or(0.0);
+                    let c_center = grid.get(idx, center.0, center.1).unwrap_or(0.0);
+                    println!(
+                        "    {:<24} | M={mw:.5} kg/mol | D={:.3e} m^2/s | q={:+} | P={p:.3e} m/s | pusat={c_center:.4} mM",
+                        s.display_name, d_coeffs[idx], s.net_charge_ph7
+                    );
+                }
+            }
+
+            let mut perms: Vec<(usize, f64)> = substances
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| {
+                    let mw = s.molar_mass_kg_mol?;
+                    let p = estimate_membrane_permeability_m_s(
+                        &SubstanceProps {
+                            molar_mass_kg_mol: mw,
+                            xlogp: s.xlogp,
+                            net_charge_ph7: s.net_charge_ph7,
+                            osmotic_factor: s.osmotic_factor,
+                        },
+                        membrane,
+                    );
+                    Some((i, p))
+                })
+                .collect();
+            perms.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+            println!("  Tercepat menembus membran pasif (3 teratas di active set):");
+            for &(idx, p) in perms.iter().take(3) {
+                let s = &substances[idx];
+                println!(
+                    "    {:<22} | q={:+} | P={p:.3e} m/s",
+                    s.display_name, s.net_charge_ph7
+                );
+            }
+            println!("  Paling tertahan membran pasif (3 terbawah di active set):");
+            for &(idx, p) in perms.iter().rev().take(3) {
+                let s = &substances[idx];
+                println!(
+                    "    {:<22} | q={:+} | P={p:.3e} m/s",
+                    s.display_name, s.net_charge_ph7
                 );
             }
         }
 
-        let mut perms: Vec<(usize, f64)> = substances
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| {
-                let mw = s.molar_mass_kg_mol?;
-                let p = estimate_membrane_permeability_m_s(
-                    &SubstanceProps {
-                        molar_mass_kg_mol: mw,
-                        xlogp: s.xlogp,
-                        net_charge_ph7: s.net_charge_ph7,
-                        osmotic_factor: s.osmotic_factor,
-                    },
-                    membrane,
-                );
-                Some((i, p))
-            })
-            .collect();
-        perms.sort_by(|a, b| b.1.total_cmp(&a.1));
-
-        println!("  Tercepat menembus membran pasif (3 teratas di active set):");
-        for &(idx, p) in perms.iter().take(3) {
-            let s = &substances[idx];
-            println!(
-                "    {:<22} | q={:+} | P={p:.3e} m/s",
-                s.display_name, s.net_charge_ph7
-            );
-        }
-        println!("  Paling tertahan membran pasif (3 terbawah di active set):");
-        for &(idx, p) in perms.iter().rev().take(3) {
-            let s = &substances[idx];
-            println!(
-                "    {:<22} | q={:+} | P={p:.3e} m/s",
-                s.display_name, s.net_charge_ph7
-            );
-        }
-    }
-
-    if !substances.is_empty() {
         let mut by_mass: Vec<usize> = (0..substances.len()).collect();
         by_mass.sort_by(|&a, &b| {
             let ma = substances[a].molar_mass_kg_mol.unwrap_or(f64::INFINITY);
@@ -624,11 +794,19 @@ fn main() -> ExitCode {
         }
     }
 
+    report_organism_comparison(&organisms, temp_k);
+    report_selectivity_audit(
+        &args.db_path,
+        &interactions,
+        &organisms,
+        &resolved_include_ids,
+    );
+
     let name_map: BTreeMap<&str, &str> = substances
         .iter()
         .map(|s| (s.substance_id.as_str(), s.display_name.as_str()))
         .collect();
-    if args.include_reactions || args.all_substances {
+    if (args.include_reactions || args.all_substances) && !substances.is_empty() {
         println!("\nSampel reaksi nyata dari SQLite:");
         if let Some(rxn) = reactions.iter().find(|r| !is_transporter(r)) {
             println!(

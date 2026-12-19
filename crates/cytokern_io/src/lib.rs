@@ -18,6 +18,7 @@ pub struct DbSummary {
     pub gene_count: usize,
     pub reaction_count: usize,
     pub participant_count: usize,
+    pub interaction_count: usize,
 }
 
 /// Representasi baris senyawa yang dimuat dari database lokal.
@@ -94,6 +95,21 @@ pub struct ReactionRecord {
     pub participants: Vec<ReactionParticipantRecord>,
 }
 
+/// Relasi interaksi zat/protein terhadap protein target beserta organisme pemiliknya.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InteractionRecord {
+    pub interaction_id: String,
+    pub actor_type: String,
+    pub actor_id: String,
+    pub actor_display_name: String,
+    pub target_protein_id: String,
+    pub target_protein_name: String,
+    pub target_organism_id: Option<String>,
+    pub interaction_type: String,
+    pub ki_or_kd_mol_m3: Option<f64>,
+    pub confidence: String,
+}
+
 fn open_db(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path)?;
     conn.busy_timeout(Duration::from_secs(30))?;
@@ -134,6 +150,7 @@ pub fn inspect_connection(conn: &Connection) -> Result<DbSummary> {
         gene_count: count_table(conn, "SELECT COUNT(*) FROM genes")?,
         reaction_count: count_table(conn, "SELECT COUNT(*) FROM reactions")?,
         participant_count: count_table(conn, "SELECT COUNT(*) FROM reaction_participants")?,
+        interaction_count: count_table(conn, "SELECT COUNT(*) FROM interactions")?,
     })
 }
 
@@ -445,6 +462,66 @@ pub fn load_reactions_from_connection(
 pub fn load_reactions(path: &Path, lang: &str) -> Result<Vec<ReactionRecord>> {
     let conn = open_db(path)?;
     load_reactions_from_connection(&conn, lang)
+}
+
+/// Memuat daftar interaksi obat/senyawa/protein terhadap protein target secara deterministik.
+pub fn load_interactions_from_connection(
+    conn: &Connection,
+    lang: &str,
+) -> Result<Vec<InteractionRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT i.interaction_id,
+                i.actor_type,
+                i.actor_id,
+                COALESCE(ts.display_name, tp_actor.display_name, i.actor_id),
+                i.target_protein_id,
+                COALESCE(tp_target.display_name, i.target_protein_id),
+                op.organism_id,
+                i.interaction_type,
+                i.ki_or_kd_mol_m3,
+                i.confidence
+         FROM interactions i
+         LEFT JOIN organism_proteins op
+           ON op.protein_id = i.target_protein_id
+         LEFT JOIN translations ts
+           ON i.actor_type = 'substance'
+          AND ts.entity_type = 'substance'
+          AND ts.entity_id = i.actor_id
+          AND ts.lang = ?1
+         LEFT JOIN translations tp_actor
+           ON i.actor_type = 'protein'
+          AND tp_actor.entity_type = 'protein'
+          AND tp_actor.entity_id = i.actor_id
+          AND tp_actor.lang = ?1
+         LEFT JOIN translations tp_target
+           ON tp_target.entity_type = 'protein'
+          AND tp_target.entity_id = i.target_protein_id
+          AND tp_target.lang = ?1
+         ORDER BY i.actor_id ASC, COALESCE(op.organism_id, '') ASC, i.interaction_id ASC",
+    )?;
+
+    let rows = stmt.query_map([lang], |row| {
+        Ok(InteractionRecord {
+            interaction_id: row.get(0)?,
+            actor_type: row.get(1)?,
+            actor_id: row.get(2)?,
+            actor_display_name: row.get(3)?,
+            target_protein_id: row.get(4)?,
+            target_protein_name: row.get(5)?,
+            target_organism_id: row.get(6)?,
+            interaction_type: row.get(7)?,
+            ki_or_kd_mol_m3: row.get(8)?,
+            confidence: row.get(9)?,
+        })
+    })?;
+
+    rows.collect()
+}
+
+/// Membuka file database SQLite lokal lalu memuat daftar interaksi.
+pub fn load_interactions(path: &Path, lang: &str) -> Result<Vec<InteractionRecord>> {
+    let conn = open_db(path)?;
+    load_interactions_from_connection(&conn, lang)
 }
 
 #[cfg(test)]
