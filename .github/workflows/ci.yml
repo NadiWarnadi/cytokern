@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   schema_and_etl:
     name: SQL Schema & ETL Checks (${{ matrix.os }})
@@ -17,6 +20,8 @@ jobs:
     steps:
       # Sesuaikan tag major action bila GitHub menampilkan versi terbaru di tab Actions
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -62,6 +67,8 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
 
       - name: Cek ketersediaan Cargo.toml
         id: check_cargo
