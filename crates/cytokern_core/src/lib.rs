@@ -15,6 +15,13 @@ pub use biology::{
     evaluate_osmotic_status, passive_membrane_flux_mol_s, ph_activity_factor, temp_activity_factor,
 };
 pub use rng::SeededRng;
+pub mod coupling;
+pub use coupling::{
+    CoupledCellConfig, CoupledCellState, CoupledInhibitionMode, CoupledInteractionSpec,
+    CoupledParticipant, CoupledReactionSpec, CoupledStepReport, CoupledSubstance, CouplingError,
+    TargetCompartment, exact_membrane_exchange, ph_activity_factor_bell, sphere_surface_area_m2,
+    thermal_activity_factor,
+};
 
 pub use stoichiometry::{StoichError, StoichReaction, StoichTerm, StoichiometryMatrix};
 

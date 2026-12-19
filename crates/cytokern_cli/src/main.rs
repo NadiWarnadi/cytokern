@@ -11,12 +11,17 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use cytokern_core::{
-    DEFAULT_MOLECULE_DENSITY_KG_M3, DiffusionGrid, MembraneContext, SeededRng, StoichReaction,
-    StoichTerm, StoichiometryMatrix, SubstanceProps, WATER_VISCOSITY_37C_PA_S, WallClass,
-    compute_ph, estimate_diffusion_m2_s, estimate_membrane_permeability_m_s,
-    evaluate_osmotic_status,
+    CoupledCellConfig, CoupledCellState, CoupledInhibitionMode, CoupledInteractionSpec,
+    CoupledParticipant, CoupledReactionSpec, CoupledSubstance, DEFAULT_MOLECULE_DENSITY_KG_M3,
+    DiffusionGrid, MembraneContext, SeededRng, StoichReaction, StoichTerm, StoichiometryMatrix,
+    SubstanceProps, TargetCompartment, WATER_VISCOSITY_37C_PA_S, WallClass, compute_ph,
+    estimate_diffusion_m2_s, estimate_membrane_permeability_m_s, evaluate_osmotic_status,
+    sphere_surface_area_m2,
 };
-use cytokern_io::{InteractionRecord, OrganismRecord, Placement, ReactionRecord, SubstanceRecord};
+use cytokern_io::{
+    InitialCompartment, InteractionRecord, OrganismRecord, Placement, ReactionRecord,
+    ScenarioConfig, SubstanceRecord,
+};
 
 struct CliArgs {
     db_path: Option<PathBuf>,
@@ -101,8 +106,483 @@ fn csv_escape(field: &str) -> String {
     }
 }
 
+fn run_coupled_scenario(args: &CliArgs, config: &ScenarioConfig) -> Result<(), String> {
+    let sim = &config.simulation;
+    let grid_cfg = &config.grid;
+    let cpl = &config.coupling;
+
+    let db_path = args
+        .db_path
+        .clone()
+        .or_else(|| sim.db_path.as_ref().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("data").join("cytokern.db"));
+    if !db_path.exists() {
+        return Err(format!("Database tidak ditemukan: {}", db_path.display()));
+    }
+
+    let out_path = args
+        .output_csv
+        .clone()
+        .or_else(|| sim.output_csv.as_ref().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("out").join(format!("{}.csv", sim.name)));
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("gagal membuat folder output {}: {err}", parent.display()))?;
+    }
+
+    let organisms = cytokern_io::load_organisms(&db_path, &sim.lang)
+        .map_err(|err| format!("gagal memuat organisme: {err}"))?;
+    let org = organisms
+        .iter()
+        .find(|o| o.organism_id == sim.organism_id)
+        .ok_or_else(|| format!("organisme tidak ditemukan di DB: {}", sim.organism_id))?;
+
+    let all_reactions = cytokern_io::load_reactions(&db_path, &sim.lang)
+        .map_err(|err| format!("gagal memuat reaksi: {err}"))?;
+    let interactions = cytokern_io::load_interactions(&db_path, &sim.lang)
+        .map_err(|err| format!("gagal memuat interaksi: {err}"))?;
+
+    let queries: Vec<String> = config.substances.iter().map(|s| s.query.clone()).collect();
+    let (resolved_ids, missing_queries) = if queries.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        cytokern_io::resolve_substance_ids(&db_path, &queries)
+            .map_err(|err| format!("gagal meresolusi zat skenario: {err}"))?
+    };
+    if !missing_queries.is_empty() {
+        return Err(format!(
+            "zat dalam skenario tidak ditemukan di katalog: {}",
+            missing_queries.join(", ")
+        ));
+    }
+
+    let participant_ids: BTreeSet<String> = if sim.include_reactions {
+        cytokern_io::load_reaction_participant_ids(&db_path, Some(&org.organism_id))
+            .map_err(|err| format!("gagal memuat partisipan reaksi: {err}"))?
+            .into_iter()
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+
+    let mut active_ids = participant_ids.clone();
+    active_ids.extend(resolved_ids.iter().cloned());
+    if active_ids.is_empty() {
+        return Err(
+            "active set kosong; tambahkan [[substances]] atau aktifkan include_reactions"
+                .to_string(),
+        );
+    }
+
+    let active = cytokern_io::load_active_substances_by_ids(&db_path, &sim.lang, &active_ids)
+        .map_err(|err| format!("gagal memuat active substance set: {err}"))?;
+    let substances = &active.substances;
+    if substances.is_empty() {
+        return Err("tidak ada senyawa aktif yang berhasil dimuat".to_string());
+    }
+
+    let is_cellular = !matches!(org.domain_class.as_str(), "virus" | "viroid" | "prion");
+    let membrane = MembraneContext {
+        has_outer_membrane: org.has_outer_membrane,
+    };
+
+    let d_coeffs: Vec<f64> = substances
+        .iter()
+        .map(|s| {
+            s.molar_mass_kg_mol
+                .and_then(|mw| {
+                    estimate_diffusion_m2_s(
+                        mw,
+                        sim.temperature_k,
+                        WATER_VISCOSITY_37C_PA_S,
+                        DEFAULT_MOLECULE_DENSITY_KG_M3,
+                    )
+                })
+                .unwrap_or(0.0)
+        })
+        .collect();
+
+    let coupled_subs: Vec<CoupledSubstance> = substances
+        .iter()
+        .map(|s| {
+            let perm = s
+                .molar_mass_kg_mol
+                .map(|mw| {
+                    estimate_membrane_permeability_m_s(
+                        &SubstanceProps {
+                            molar_mass_kg_mol: mw,
+                            xlogp: s.xlogp,
+                            net_charge_ph7: s.net_charge_ph7,
+                            osmotic_factor: s.osmotic_factor,
+                        },
+                        membrane,
+                    )
+                })
+                .unwrap_or(0.0);
+            CoupledSubstance {
+                permeability_m_s: perm,
+                molar_mass_kg_mol: s.molar_mass_kg_mol,
+                osmotic_factor: s.osmotic_factor,
+            }
+        })
+        .collect();
+
+    let coupled_rxns: Vec<CoupledReactionSpec> = if sim.include_reactions && is_cellular {
+        all_reactions
+            .iter()
+            .filter(|rxn| {
+                rxn.participants
+                    .iter()
+                    .all(|p| active.id_to_index.contains_key(&p.substance_id))
+            })
+            .map(|rxn| CoupledReactionSpec {
+                catalyst_protein_id: rxn.catalyst_protein_id.clone(),
+                is_reversible: rxn.is_reversible,
+                km_mol_m3: rxn.km_mol_m3,
+                kcat_s_inv: rxn.kcat_s_inv,
+                participants: rxn
+                    .participants
+                    .iter()
+                    .map(|p| CoupledParticipant {
+                        substance_idx: active.id_to_index[&p.substance_id],
+                        compartment_id: p.compartment_id.clone(),
+                        is_substrate: p.role == "substrate",
+                        stoich_coeff: p.stoich_coeff,
+                    })
+                    .collect(),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let coupled_ixs: Vec<CoupledInteractionSpec> = interactions
+        .iter()
+        .filter(|ix| {
+            ix.actor_type == "substance"
+                && ix.target_organism_id.as_deref() == Some(org.organism_id.as_str())
+        })
+        .filter_map(|ix| {
+            let &actor_idx = active.id_to_index.get(&ix.actor_id)?;
+            let ki = ix.ki_or_kd_mol_m3?;
+            if !ki.is_finite() || ki <= 0.0 {
+                return None;
+            }
+            Some(CoupledInteractionSpec {
+                actor_substance_idx: actor_idx,
+                target_protein_id: ix.target_protein_id.clone(),
+                target_compartment: TargetCompartment::parse_str(
+                    ix.target_compartment_id.as_deref(),
+                    &org.domain_class,
+                ),
+                mode: CoupledInhibitionMode::parse_str(&ix.interaction_type),
+                ki_or_kd_mol_m3: ki,
+            })
+        })
+        .collect();
+
+    let dx_m = grid_cfg.domain_width_m / grid_cfg.width as f64;
+    let node_vol_m3 = dx_m * dx_m * grid_cfg.depth_m;
+    let total_vol_m3 = (grid_cfg.width * grid_cfg.height) as f64 * node_vol_m3;
+    let center = (grid_cfg.width / 2, grid_cfg.height / 2);
+    let edge = (0, grid_cfg.height / 2);
+    let cell_volume_m3 = org.cell_volume_fl.unwrap_or_else(|| {
+        eprintln!(
+            "[WARN] cell_volume_fl kosong untuk {}; memakai fallback 1.0 fL",
+            org.organism_id
+        );
+        1.0
+    }) * 1e-18;
+
+    let mut grid = DiffusionGrid::new(
+        grid_cfg.width,
+        grid_cfg.height,
+        dx_m,
+        grid_cfg.depth_m,
+        d_coeffs,
+    )
+    .map_err(|err| format!("gagal menginisialisasi grid difusi: {err}"))?;
+
+    let cell_config = CoupledCellConfig {
+        cell_x: center.0,
+        cell_y: center.1,
+        cell_count: cpl.cell_count,
+        cell_volume_m3,
+        cell_surface_area_m2: sphere_surface_area_m2(cell_volume_m3),
+        node_volume_m3: node_vol_m3,
+        wall_class: WallClass::parse_str(&org.wall_class),
+        wall_thickness_nm: org.wall_thickness_nm,
+        is_cellular,
+        temperature_k: sim.temperature_k,
+        ph: sim.ph,
+        opt_temp_k: org.opt_temp_k,
+        min_temp_k: org.min_temp_k,
+        max_temp_k: org.max_temp_k,
+        opt_ph: org.opt_ph,
+        base_internal_osm_mol_m3: sim.internal_conc_mol_m3,
+        base_external_osm_mol_m3: sim.external_conc_mol_m3,
+        enable_reactions: cpl.enable_reactions,
+        fallback_vmax_mol_m3_s: cpl.fallback_vmax_mol_m3_s,
+        fallback_km_mol_m3: cpl.fallback_km_mol_m3,
+        viability_decay_rate_s_inv: cpl.viability_decay_rate_s_inv,
+    };
+
+    let rxn_count = coupled_rxns.len();
+    let ix_count = coupled_ixs.len();
+    let mut state = CoupledCellState::new(cell_config, coupled_subs, &coupled_rxns, coupled_ixs)
+        .map_err(|err| format!("gagal menginisialisasi state terkopel: {err}"))?;
+
+    if is_cellular && cpl.baseline_metabolite_conc_mol_m3 > 0.0 {
+        for sid in &participant_ids {
+            if let Some(&idx) = active.id_to_index.get(sid) {
+                state.intracellular_concs[idx] = cpl.baseline_metabolite_conc_mol_m3;
+            }
+        }
+    }
+
+    let mut rng = SeededRng::new(sim.seed);
+    let mut tracked_indices = Vec::new();
+    for (spec, sid) in config.substances.iter().zip(&resolved_ids) {
+        let Some(&idx) = active.id_to_index.get(sid) else {
+            continue;
+        };
+        if !tracked_indices.contains(&idx) {
+            tracked_indices.push(idx);
+        }
+        let jitter = if sim.noise_rel_amplitude > 0.0 {
+            1.0 + rng.next_signed_f64() * sim.noise_rel_amplitude
+        } else {
+            1.0
+        };
+        let eff_conc = (spec.initial_conc_mol_m3 * jitter).max(0.0);
+
+        match spec.initial_compartment {
+            InitialCompartment::Intracellular => {
+                if is_cellular {
+                    state.intracellular_concs[idx] += eff_conc;
+                }
+            }
+            InitialCompartment::Extracellular => match spec.placement {
+                Placement::Center => {
+                    let prev = grid.get(idx, center.0, center.1).unwrap_or(0.0);
+                    grid.set(idx, center.0, center.1, prev + eff_conc)
+                        .map_err(|err| err.to_string())?;
+                }
+                Placement::Border => {
+                    for y in 0..grid_cfg.height {
+                        for x in 0..grid_cfg.width {
+                            if x == 0
+                                || x == grid_cfg.width - 1
+                                || y == 0
+                                || y == grid_cfg.height - 1
+                            {
+                                let prev = grid.get(idx, x, y).unwrap_or(0.0);
+                                grid.set(idx, x, y, prev + eff_conc)
+                                    .map_err(|err| err.to_string())?;
+                            }
+                        }
+                    }
+                }
+                Placement::Uniform => {
+                    for y in 0..grid_cfg.height {
+                        for x in 0..grid_cfg.width {
+                            let prev = grid.get(idx, x, y).unwrap_or(0.0);
+                            grid.set(idx, x, y, prev + eff_conc)
+                                .map_err(|err| err.to_string())?;
+                        }
+                    }
+                }
+                Placement::RandomSpot => {
+                    let rx = rng.gen_range_usize(1, grid_cfg.width - 1);
+                    let ry = rng.gen_range_usize(1, grid_cfg.height - 1);
+                    let prev = grid.get(idx, rx, ry).unwrap_or(0.0);
+                    grid.set(idx, rx, ry, prev + eff_conc)
+                        .map_err(|err| err.to_string())?;
+                }
+            },
+        }
+    }
+
+    if tracked_indices.is_empty() {
+        for i in 0..substances.len().min(3) {
+            tracked_indices.push(i);
+        }
+    }
+
+    let initial_mass_kg = state.total_system_mass_kg(&grid);
+    let (init_dp_kpa, init_status) = state.evaluate_osmosis(&grid);
+    state.refresh_occupancies(&grid);
+
+    let file = File::create(&out_path)
+        .map_err(|err| format!("gagal membuat file CSV {}: {err}", out_path.display()))?;
+    let mut writer = BufWriter::new(file);
+    writeln!(
+        writer,
+        "tick,time_s,seed,organism_id,temperature_k,ph,osmotic_dp_kpa,osmotic_status,viability,active_flux_l1,substeps,substance_id,display_name,center_ext_mM,center_int_mM,edge_ext_mM,mean_ext_mM,total_sys_mol,system_mass_rel_err,target_occupancy"
+    )
+    .map_err(|err| format!("gagal menulis header CSV: {err}"))?;
+
+    let ticks = (sim.total_time_s / sim.dt_s).round() as usize;
+    let seed = sim.seed;
+    let temp_k = sim.temperature_k;
+    let ph = sim.ph;
+    let org_esc = csv_escape(&org.organism_id);
+
+    let mut rows_written = 0_usize;
+    let mut max_sys_mass_err = 0.0_f64;
+    let mut max_substeps_all = 0_usize;
+    let mut last_dp_kpa = init_dp_kpa;
+    let mut last_status = init_status;
+    let mut last_flux_l1 = 0.0_f64;
+
+    for tick in 0..=ticks {
+        let (substeps, dp_kpa, status, flux_l1) = if tick == 0 {
+            (0, init_dp_kpa, init_status, 0.0)
+        } else {
+            let report = state
+                .step(&mut grid, sim.dt_s)
+                .map_err(|err| format!("simulasi terkopel gagal di tick {tick}: {err}"))?;
+            (
+                report.substeps,
+                report.osmotic_dp_kpa,
+                report.osmotic_status,
+                report.active_flux_l1,
+            )
+        };
+        max_substeps_all = max_substeps_all.max(substeps);
+        last_dp_kpa = dp_kpa;
+        last_status = status;
+        last_flux_l1 = flux_l1;
+
+        let curr_mass_kg = state.total_system_mass_kg(&grid);
+        let sys_mass_rel_err = if initial_mass_kg > 0.0 {
+            (curr_mass_kg - initial_mass_kg).abs() / initial_mass_kg
+        } else {
+            0.0
+        };
+        max_sys_mass_err = max_sys_mass_err.max(sys_mass_rel_err);
+
+        let should_write = tick == ticks || tick % sim.sample_every_ticks == 0;
+        if !should_write {
+            continue;
+        }
+
+        let time_s = tick as f64 * sim.dt_s;
+        let status_label = match status {
+            Some(s) => format!("{s:?}"),
+            None => {
+                if is_cellular {
+                    "Unknown".to_string()
+                } else {
+                    "VirionNonCell".to_string()
+                }
+            }
+        };
+        let viability = state.viability;
+
+        for &idx in &tracked_indices {
+            let sub = &substances[idx];
+            let sid_esc = csv_escape(&sub.substance_id);
+            let name_esc = csv_escape(&sub.display_name);
+            let c_ext_center = grid.get(idx, center.0, center.1).unwrap_or(0.0);
+            let c_int_center = state.intracellular_concs[idx];
+            let c_ext_edge = grid.get(idx, edge.0, edge.1).unwrap_or(0.0);
+            let ext_mol = grid.total_moles(idx).unwrap_or(0.0);
+            let c_ext_mean = if total_vol_m3 > 0.0 {
+                ext_mol / total_vol_m3
+            } else {
+                0.0
+            };
+            let total_sys_mol = state.total_system_moles(&grid, idx);
+            let occ_str = match state.max_occupancy_for_substance(idx) {
+                Some(occ) => format!("{occ:.6}"),
+                None => String::new(),
+            };
+
+            writeln!(
+                writer,
+                "{tick},{time_s:.4},{seed},{org_esc},{temp_k:.2},{ph:.2},{dp_kpa:.2},{status_label},{viability:.6},{flux_l1:.6},{substeps},{sid_esc},{name_esc},{c_ext_center:.6},{c_int_center:.6},{c_ext_edge:.6},{c_ext_mean:.6},{total_sys_mol:.6e},{sys_mass_rel_err:.3e},{occ_str}"
+            )
+            .map_err(|err| format!("gagal menulis baris CSV: {err}"))?;
+            rows_written += 1;
+        }
+    }
+
+    writer
+        .flush()
+        .map_err(|err| format!("gagal flush file CSV {}: {err}", out_path.display()))?;
+
+    let format_status = |s: Option<cytokern_core::OsmoticStatus>| -> String {
+        match s {
+            Some(val) => format!("{val:?}"),
+            None => {
+                if is_cellular {
+                    "Unknown".to_string()
+                } else {
+                    "VirionNonCell".to_string()
+                }
+            }
+        }
+    };
+
+    println!("Cytokern Coupled Scenario OK");
+    println!("Skenario       : {} (seed={seed})", sim.name);
+    println!(
+        "Organisme      : {} ({}) | koloni={:.0} sel",
+        org.display_name, org.organism_id, cpl.cell_count
+    );
+    println!(
+        "Active set     : {} zat | {rxn_count} reaksi | {ix_count} interaksi ({} dilacak ke CSV)",
+        substances.len(),
+        tracked_indices.len()
+    );
+    println!(
+        "Grid & waktu   : {}x{}, dx={:.2} um, t={:.2} s ({ticks} tick, max_substeps={max_substeps_all})",
+        grid_cfg.width,
+        grid_cfg.height,
+        dx_m * 1e6,
+        sim.total_time_s
+    );
+    println!(
+        "Osmosis        : {:.2} kPa ({}) -> {:.2} kPa ({})",
+        init_dp_kpa,
+        format_status(init_status),
+        last_dp_kpa,
+        format_status(last_status)
+    );
+    println!(
+        "Viability      : 1.0000 -> {:.4} | active_flux_l1 akhir={last_flux_l1:.4} mM/s",
+        state.viability
+    );
+    println!("Galat massa kg : {max_sys_mass_err:.3e} (sistem penuh: difusi + membran + reaksi)");
+    println!(
+        "Output CSV     : {} ({rows_written} baris)",
+        out_path.display()
+    );
+
+    for &idx in &tracked_indices {
+        let occ_label = match state.max_occupancy_for_substance(idx) {
+            Some(occ) => format!("{occ:.4}"),
+            None => "-".to_string(),
+        };
+        println!(
+            "  {:<20} | ext={:.5} mM | int={:.5} mM | occ={occ_label}",
+            substances[idx].display_name,
+            grid.get(idx, center.0, center.1).unwrap_or(0.0),
+            state.intracellular_concs[idx]
+        );
+    }
+
+    Ok(())
+}
+
 fn run_scenario(args: &CliArgs, scenario_path: &Path) -> Result<(), String> {
     let config = cytokern_io::load_scenario(scenario_path)?;
+    if config.coupling.enabled {
+        return run_coupled_scenario(args, &config);
+    }
     let sim = &config.simulation;
     let grid_cfg = &config.grid;
 

@@ -7,8 +7,8 @@ use std::path::Path;
 use std::time::Duration;
 pub mod scenario;
 pub use scenario::{
-    GridSection, Placement, ScenarioConfig, SimulationSection, SubstanceSpec, load_scenario,
-    parse_scenario_str,
+    CouplingSection, GridSection, InitialCompartment, Placement, ScenarioConfig, SimulationSection,
+    SubstanceSpec, load_scenario, parse_scenario_str,
 };
 
 use rusqlite::{Connection, Error, Result, Row};
@@ -113,6 +113,7 @@ pub struct InteractionRecord {
     pub interaction_type: String,
     pub ki_or_kd_mol_m3: Option<f64>,
     pub confidence: String,
+    pub target_compartment_id: Option<String>,
 }
 
 fn open_db(path: &Path) -> Result<Connection> {
@@ -482,6 +483,7 @@ pub fn load_interactions_from_connection(
                 i.target_protein_id,
                 COALESCE(tp_target.display_name, i.target_protein_id),
                 op.organism_id,
+                op.compartment_id,
                 i.interaction_type,
                 i.ki_or_kd_mol_m3,
                 i.confidence
@@ -514,9 +516,10 @@ pub fn load_interactions_from_connection(
             target_protein_id: row.get(4)?,
             target_protein_name: row.get(5)?,
             target_organism_id: row.get(6)?,
-            interaction_type: row.get(7)?,
-            ki_or_kd_mol_m3: row.get(8)?,
-            confidence: row.get(9)?,
+            target_compartment_id: row.get(7)?,
+            interaction_type: row.get(8)?,
+            ki_or_kd_mol_m3: row.get(9)?,
+            confidence: row.get(10)?,
         })
     })?;
 

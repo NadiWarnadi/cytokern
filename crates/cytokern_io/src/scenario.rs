@@ -47,6 +47,65 @@ fn default_depth_m() -> f64 {
     10e-6
 }
 
+fn default_cell_count() -> f64 {
+    10.0
+}
+
+fn default_fallback_vmax() -> f64 {
+    0.05
+}
+
+fn default_fallback_km() -> f64 {
+    1.0
+}
+
+fn default_viability_decay() -> f64 {
+    0.05
+}
+
+/// Kompartemen awal penempatan zat dalam skenario.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InitialCompartment {
+    #[default]
+    Extracellular,
+    Intracellular,
+}
+
+/// Konfigurasi kopel operator-splitting antara difusi, membran, reaksi, dan osmosis.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CouplingSection {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_cell_count")]
+    pub cell_count: f64,
+    #[serde(default = "default_true")]
+    pub enable_reactions: bool,
+    #[serde(default)]
+    pub baseline_metabolite_conc_mol_m3: f64,
+    #[serde(default = "default_fallback_vmax")]
+    pub fallback_vmax_mol_m3_s: f64,
+    #[serde(default = "default_fallback_km")]
+    pub fallback_km_mol_m3: f64,
+    #[serde(default = "default_viability_decay")]
+    pub viability_decay_rate_s_inv: f64,
+}
+
+impl Default for CouplingSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            cell_count: default_cell_count(),
+            enable_reactions: true,
+            baseline_metabolite_conc_mol_m3: 0.0,
+            fallback_vmax_mol_m3_s: default_fallback_vmax(),
+            fallback_km_mol_m3: default_fallback_km(),
+            viability_decay_rate_s_inv: default_viability_decay(),
+        }
+    }
+}
+
 /// Lokasi awal pemberian zat pada grid 2D.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -118,6 +177,8 @@ pub struct SubstanceSpec {
     pub initial_conc_mol_m3: f64,
     #[serde(default)]
     pub placement: Placement,
+    #[serde(default)]
+    pub initial_compartment: InitialCompartment,
 }
 
 /// Konfigurasi lengkap satu eksperimen headless.
@@ -127,6 +188,8 @@ pub struct ScenarioConfig {
     pub simulation: SimulationSection,
     #[serde(default)]
     pub grid: GridSection,
+    #[serde(default)]
+    pub coupling: CouplingSection,
     #[serde(default)]
     pub substances: Vec<SubstanceSpec>,
 }
@@ -192,6 +255,24 @@ impl ScenarioConfig {
                     "substances[{i}].initial_conc_mol_m3 harus berhingga dan >= 0"
                 ));
             }
+        }
+        let cpl = &self.coupling;
+        if !cpl.cell_count.is_finite() || cpl.cell_count <= 0.0 {
+            return Err("coupling.cell_count harus berhingga dan > 0".to_string());
+        }
+        if !cpl.baseline_metabolite_conc_mol_m3.is_finite()
+            || cpl.baseline_metabolite_conc_mol_m3 < 0.0
+        {
+            return Err("coupling.baseline_metabolite_conc_mol_m3 harus >= 0".to_string());
+        }
+        if !cpl.fallback_vmax_mol_m3_s.is_finite() || cpl.fallback_vmax_mol_m3_s < 0.0 {
+            return Err("coupling.fallback_vmax_mol_m3_s harus >= 0".to_string());
+        }
+        if !cpl.fallback_km_mol_m3.is_finite() || cpl.fallback_km_mol_m3 <= 0.0 {
+            return Err("coupling.fallback_km_mol_m3 harus > 0".to_string());
+        }
+        if !cpl.viability_decay_rate_s_inv.is_finite() || cpl.viability_decay_rate_s_inv < 0.0 {
+            return Err("coupling.viability_decay_rate_s_inv harus >= 0".to_string());
         }
 
         Ok(())
@@ -272,4 +353,46 @@ ph = 15.0
 "#;
         assert!(parse_scenario_str(bad_ph).is_err());
     }
+}
+
+#[test]
+fn parses_coupling_section_and_rejects_invalid_values() {
+    let ok_toml = r#"
+[simulation]
+name = "coupled_ok"
+organism_id = "tax:511145"
+total_time_s = 5.0
+dt_s = 0.2
+
+[coupling]
+enabled = true
+cell_count = 50.0
+baseline_metabolite_conc_mol_m3 = 1.0
+
+[[substances]]
+query = "ampisilin"
+initial_conc_mol_m3 = 0.05
+placement = "border"
+initial_compartment = "extracellular"
+"#;
+    let cfg = parse_scenario_str(ok_toml).unwrap();
+    assert!(cfg.coupling.enabled);
+    assert_eq!(cfg.coupling.cell_count, 50.0);
+    assert_eq!(
+        cfg.substances[0].initial_compartment,
+        InitialCompartment::Extracellular
+    );
+
+    let bad_toml = r#"
+[simulation]
+name = "coupled_bad"
+organism_id = "tax:511145"
+total_time_s = 5.0
+dt_s = 0.2
+
+[coupling]
+enabled = true
+cell_count = 0.0
+"#;
+    assert!(parse_scenario_str(bad_toml).is_err());
 }
