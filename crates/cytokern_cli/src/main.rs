@@ -4,19 +4,24 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use cytokern_core::{
-    DEFAULT_MOLECULE_DENSITY_KG_M3, DiffusionGrid, MembraneContext, StoichReaction, StoichTerm,
-    StoichiometryMatrix, SubstanceProps, WATER_VISCOSITY_37C_PA_S, WallClass, compute_ph,
-    estimate_diffusion_m2_s, estimate_membrane_permeability_m_s, evaluate_osmotic_status,
+    DEFAULT_MOLECULE_DENSITY_KG_M3, DiffusionGrid, MembraneContext, SeededRng, StoichReaction,
+    StoichTerm, StoichiometryMatrix, SubstanceProps, WATER_VISCOSITY_37C_PA_S, WallClass,
+    compute_ph, estimate_diffusion_m2_s, estimate_membrane_permeability_m_s,
+    evaluate_osmotic_status,
 };
-use cytokern_io::{InteractionRecord, OrganismRecord, ReactionRecord, SubstanceRecord};
+use cytokern_io::{InteractionRecord, OrganismRecord, Placement, ReactionRecord, SubstanceRecord};
 
 struct CliArgs {
-    db_path: PathBuf,
+    db_path: Option<PathBuf>,
+    scenario_path: Option<PathBuf>,
+    output_csv: Option<PathBuf>,
     organism_id: Option<String>,
     includes: Vec<String>,
     include_reactions: bool,
@@ -24,7 +29,9 @@ struct CliArgs {
 }
 
 fn parse_args() -> Result<CliArgs, String> {
-    let mut db_path = PathBuf::from("data").join("cytokern.db");
+    let mut db_path = None;
+    let mut scenario_path = None;
+    let mut output_csv = None;
     let mut organism_id = None;
     let mut includes = Vec::new();
     let mut include_reactions = true;
@@ -37,7 +44,19 @@ fn parse_args() -> Result<CliArgs, String> {
                 let Some(val) = args.next() else {
                     return Err("argumen --db memerlukan path file".to_string());
                 };
-                db_path = PathBuf::from(val);
+                db_path = Some(PathBuf::from(val));
+            }
+            "--scenario" => {
+                let Some(val) = args.next() else {
+                    return Err("argumen --scenario memerlukan path file .toml".to_string());
+                };
+                scenario_path = Some(PathBuf::from(val));
+            }
+            "--out" => {
+                let Some(val) = args.next() else {
+                    return Err("argumen --out memerlukan path file .csv".to_string());
+                };
+                output_csv = Some(PathBuf::from(val));
             }
             "--organism" => {
                 let Some(val) = args.next() else {
@@ -57,7 +76,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--all-substances" => all_substances = true,
             other => {
                 return Err(format!(
-                    "argumen tidak dikenal: {other}\nOpsi: --db <path> [--organism <id>] [--include <zat>]... [--no-reactions] [--all-substances]"
+                    "argumen tidak dikenal: {other}\nOpsi: [--scenario <file.toml> [--out <file.csv>]] [--db <path>] [--organism <id>] [--include <zat>]... [--no-reactions] [--all-substances]"
                 ));
             }
         }
@@ -65,11 +84,330 @@ fn parse_args() -> Result<CliArgs, String> {
 
     Ok(CliArgs {
         db_path,
+        scenario_path,
+        output_csv,
         organism_id,
         includes,
         include_reactions,
         all_substances,
     })
+}
+
+fn csv_escape(field: &str) -> String {
+    if field.contains(',') || field.contains('"') || field.contains('\n') || field.contains('\r') {
+        format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field.to_string()
+    }
+}
+
+fn run_scenario(args: &CliArgs, scenario_path: &Path) -> Result<(), String> {
+    let config = cytokern_io::load_scenario(scenario_path)?;
+    let sim = &config.simulation;
+    let grid_cfg = &config.grid;
+
+    let db_path = args
+        .db_path
+        .clone()
+        .or_else(|| sim.db_path.as_ref().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("data").join("cytokern.db"));
+    if !db_path.exists() {
+        return Err(format!("Database tidak ditemukan: {}", db_path.display()));
+    }
+
+    let out_path = args
+        .output_csv
+        .clone()
+        .or_else(|| sim.output_csv.as_ref().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("out").join(format!("{}.csv", sim.name)));
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("gagal membuat folder output {}: {err}", parent.display()))?;
+    }
+
+    let organisms = cytokern_io::load_organisms(&db_path, &sim.lang)
+        .map_err(|err| format!("gagal memuat organisme: {err}"))?;
+    let org = organisms
+        .iter()
+        .find(|o| o.organism_id == sim.organism_id)
+        .ok_or_else(|| format!("organisme tidak ditemukan di DB: {}", sim.organism_id))?;
+
+    let interactions = cytokern_io::load_interactions(&db_path, &sim.lang)
+        .map_err(|err| format!("gagal memuat interaksi: {err}"))?;
+
+    let queries: Vec<String> = config.substances.iter().map(|s| s.query.clone()).collect();
+    let (resolved_ids, missing_queries) = if queries.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        cytokern_io::resolve_substance_ids(&db_path, &queries)
+            .map_err(|err| format!("gagal meresolusi zat skenario: {err}"))?
+    };
+    if !missing_queries.is_empty() {
+        return Err(format!(
+            "zat dalam skenario tidak ditemukan di katalog: {}",
+            missing_queries.join(", ")
+        ));
+    }
+
+    let mut active_ids = BTreeSet::new();
+    if sim.include_reactions {
+        let participant_ids =
+            cytokern_io::load_reaction_participant_ids(&db_path, Some(&org.organism_id))
+                .map_err(|err| format!("gagal memuat partisipan reaksi: {err}"))?;
+        active_ids.extend(participant_ids);
+    }
+    active_ids.extend(resolved_ids.iter().cloned());
+
+    if active_ids.is_empty() {
+        return Err(
+            "active set kosong; tambahkan [[substances]] atau aktifkan include_reactions"
+                .to_string(),
+        );
+    }
+
+    let active = cytokern_io::load_active_substances_by_ids(&db_path, &sim.lang, &active_ids)
+        .map_err(|err| format!("gagal memuat active substance set: {err}"))?;
+    let substances = &active.substances;
+    if substances.is_empty() {
+        return Err("tidak ada senyawa aktif yang berhasil dimuat".to_string());
+    }
+
+    let d_coeffs: Vec<f64> = substances
+        .iter()
+        .map(|s| {
+            s.molar_mass_kg_mol
+                .and_then(|mw| {
+                    estimate_diffusion_m2_s(
+                        mw,
+                        sim.temperature_k,
+                        WATER_VISCOSITY_37C_PA_S,
+                        DEFAULT_MOLECULE_DENSITY_KG_M3,
+                    )
+                })
+                .unwrap_or(0.0)
+        })
+        .collect();
+
+    let dx_m = grid_cfg.domain_width_m / grid_cfg.width as f64;
+    let total_vol_m3 = (grid_cfg.width * grid_cfg.height) as f64 * dx_m * dx_m * grid_cfg.depth_m;
+    let center = (grid_cfg.width / 2, grid_cfg.height / 2);
+    let edge = (0, grid_cfg.height / 2);
+
+    let mut grid = DiffusionGrid::new(
+        grid_cfg.width,
+        grid_cfg.height,
+        dx_m,
+        grid_cfg.depth_m,
+        d_coeffs,
+    )
+    .map_err(|err| format!("gagal menginisialisasi grid difusi: {err}"))?;
+
+    let mut rng = SeededRng::new(sim.seed);
+    let mut tracked_indices = Vec::new();
+
+    for (spec, sid) in config.substances.iter().zip(&resolved_ids) {
+        let Some(&idx) = active.id_to_index.get(sid) else {
+            continue;
+        };
+        if !tracked_indices.contains(&idx) {
+            tracked_indices.push(idx);
+        }
+        let jitter = if sim.noise_rel_amplitude > 0.0 {
+            1.0 + rng.next_signed_f64() * sim.noise_rel_amplitude
+        } else {
+            1.0
+        };
+        let eff_conc = (spec.initial_conc_mol_m3 * jitter).max(0.0);
+
+        match spec.placement {
+            Placement::Center => {
+                let prev = grid.get(idx, center.0, center.1).unwrap_or(0.0);
+                grid.set(idx, center.0, center.1, prev + eff_conc)
+                    .map_err(|err| err.to_string())?;
+            }
+            Placement::Border => {
+                for y in 0..grid_cfg.height {
+                    for x in 0..grid_cfg.width {
+                        if x == 0 || x == grid_cfg.width - 1 || y == 0 || y == grid_cfg.height - 1 {
+                            let prev = grid.get(idx, x, y).unwrap_or(0.0);
+                            grid.set(idx, x, y, prev + eff_conc)
+                                .map_err(|err| err.to_string())?;
+                        }
+                    }
+                }
+            }
+            Placement::Uniform => {
+                for y in 0..grid_cfg.height {
+                    for x in 0..grid_cfg.width {
+                        let prev = grid.get(idx, x, y).unwrap_or(0.0);
+                        grid.set(idx, x, y, prev + eff_conc)
+                            .map_err(|err| err.to_string())?;
+                    }
+                }
+            }
+            Placement::RandomSpot => {
+                let rx = rng.gen_range_usize(1, grid_cfg.width - 1);
+                let ry = rng.gen_range_usize(1, grid_cfg.height - 1);
+                let prev = grid.get(idx, rx, ry).unwrap_or(0.0);
+                grid.set(idx, rx, ry, prev + eff_conc)
+                    .map_err(|err| err.to_string())?;
+            }
+        }
+    }
+
+    if tracked_indices.is_empty() {
+        for i in 0..substances.len().min(3) {
+            grid.set(i, center.0, center.1, 1.0)
+                .map_err(|err| err.to_string())?;
+            tracked_indices.push(i);
+        }
+    }
+
+    let mut initial_moles = vec![0.0_f64; substances.len()];
+    for (idx, slot) in initial_moles.iter_mut().enumerate() {
+        *slot = grid.total_moles(idx).unwrap_or(0.0);
+    }
+
+    let ki_map: BTreeMap<&str, f64> = interactions
+        .iter()
+        .filter(|ix| {
+            ix.actor_type == "substance"
+                && ix.target_organism_id.as_deref() == Some(org.organism_id.as_str())
+        })
+        .filter_map(|ix| {
+            let ki = ix.ki_or_kd_mol_m3?;
+            if ki.is_finite() && ki > 0.0 {
+                Some((ix.actor_id.as_str(), ki))
+            } else {
+                None
+            }
+        })
+        .fold(BTreeMap::new(), |mut acc, (actor, ki)| {
+            acc.entry(actor)
+                .and_modify(|cur| {
+                    if ki < *cur {
+                        *cur = ki;
+                    }
+                })
+                .or_insert(ki);
+            acc
+        });
+
+    let wall = WallClass::parse_str(&org.wall_class);
+    let (dp_kpa, status_label) = if org.domain_class == "virus" {
+        (0.0, "VirionNonCell".to_string())
+    } else {
+        match evaluate_osmotic_status(
+            sim.temperature_k,
+            sim.internal_conc_mol_m3,
+            sim.external_conc_mol_m3,
+            wall,
+            org.wall_thickness_nm,
+        ) {
+            Some((dp_pa, status)) => (dp_pa / 1000.0, format!("{status:?}")),
+            None => (0.0, "Unknown".to_string()),
+        }
+    };
+
+    let file = File::create(&out_path)
+        .map_err(|err| format!("gagal membuat file CSV {}: {err}", out_path.display()))?;
+    let mut writer = BufWriter::new(file);
+    writeln!(
+        writer,
+        "tick,time_s,seed,organism_id,temperature_k,ph,osmotic_dp_kpa,osmotic_status,substeps,substance_id,display_name,center_mM,edge_mM,mean_mM,total_mol,mass_rel_err,target_occupancy"
+    )
+    .map_err(|err| format!("gagal menulis header CSV: {err}"))?;
+
+    let ticks = (sim.total_time_s / sim.dt_s).round() as usize;
+    let seed = sim.seed;
+    let temp_k = sim.temperature_k;
+    let ph = sim.ph;
+    let org_esc = csv_escape(&org.organism_id);
+
+    let mut rows_written = 0_usize;
+    let mut max_mass_err_all = 0.0_f64;
+    let mut max_substeps_all = 0_usize;
+
+    for tick in 0..=ticks {
+        let substeps = if tick == 0 {
+            0
+        } else {
+            grid.step(sim.dt_s)
+                .map_err(|err| format!("simulasi difusi gagal di tick {tick}: {err}"))?
+        };
+        max_substeps_all = max_substeps_all.max(substeps);
+        let time_s = tick as f64 * sim.dt_s;
+
+        let should_write = tick == ticks || tick % sim.sample_every_ticks == 0;
+        for &idx in &tracked_indices {
+            let total_mol = grid.total_moles(idx).unwrap_or(0.0);
+            let before = initial_moles[idx];
+            let rel_err = if before > 0.0 {
+                (total_mol - before).abs() / before
+            } else {
+                0.0
+            };
+            max_mass_err_all = max_mass_err_all.max(rel_err);
+
+            if !should_write {
+                continue;
+            }
+            let sub = &substances[idx];
+            let sid_esc = csv_escape(&sub.substance_id);
+            let name_esc = csv_escape(&sub.display_name);
+            let c_center = grid.get(idx, center.0, center.1).unwrap_or(0.0);
+            let c_edge = grid.get(idx, edge.0, edge.1).unwrap_or(0.0);
+            let c_mean = if total_vol_m3 > 0.0 {
+                total_mol / total_vol_m3
+            } else {
+                0.0
+            };
+            let occ_str = match ki_map.get(sub.substance_id.as_str()) {
+                Some(&ki) => format!("{:.6}", c_center / (c_center + ki)),
+                None => String::new(),
+            };
+
+            writeln!(
+                writer,
+                "{tick},{time_s:.4},{seed},{org_esc},{temp_k:.2},{ph:.2},{dp_kpa:.2},{status_label},{substeps},{sid_esc},{name_esc},{c_center:.6},{c_edge:.6},{c_mean:.6},{total_mol:.6e},{rel_err:.3e},{occ_str}"
+            )
+            .map_err(|err| format!("gagal menulis baris CSV: {err}"))?;
+            rows_written += 1;
+        }
+    }
+
+    writer
+        .flush()
+        .map_err(|err| format!("gagal flush file CSV {}: {err}", out_path.display()))?;
+
+    println!("Cytokern Scenario OK");
+    println!("Skenario       : {} (seed={seed})", sim.name);
+    println!(
+        "Organisme      : {} ({})",
+        org.display_name, org.organism_id
+    );
+    println!(
+        "Active set     : {} zat dimuat ({} dilacak ke CSV)",
+        substances.len(),
+        tracked_indices.len()
+    );
+    println!(
+        "Grid & waktu   : {}x{}, dx={:.2} um, t={:.2} s ({ticks} tick, max_substeps={max_substeps_all})",
+        grid_cfg.width,
+        grid_cfg.height,
+        dx_m * 1e6,
+        sim.total_time_s
+    );
+    println!("Osmosis        : dPi={dp_kpa:.2} kPa -> {status_label}");
+    println!("Galat massa    : {max_mass_err_all:.3e} (batas kontrak < 1.000e-9)");
+    println!(
+        "Output CSV     : {} ({rows_written} baris)",
+        out_path.display()
+    );
+
+    Ok(())
 }
 
 fn is_transporter(rxn: &ReactionRecord) -> bool {
@@ -433,36 +771,50 @@ fn main() -> ExitCode {
         }
     };
 
-    if !args.db_path.exists() {
+    if let Some(scenario_path) = args.scenario_path.as_deref() {
+        return match run_scenario(&args, scenario_path) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("[ERR] {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    let db_path = args
+        .db_path
+        .unwrap_or_else(|| PathBuf::from("data").join("cytokern.db"));
+
+    if !db_path.exists() {
         eprintln!(
             "Database tidak ditemukan: {}\nJalankan skrip ETL terlebih dahulu.",
-            args.db_path.display()
+            db_path.display()
         );
         return ExitCode::FAILURE;
     }
 
-    let summary = match cytokern_io::inspect_db(&args.db_path) {
+    let summary = match cytokern_io::inspect_db(&db_path) {
         Ok(s) => s,
         Err(err) => {
-            eprintln!("Gagal membaca database {}: {err}", args.db_path.display());
+            eprintln!("Gagal membaca database {}: {err}", db_path.display());
             return ExitCode::FAILURE;
         }
     };
-    let organisms = match cytokern_io::load_organisms(&args.db_path, "id") {
+    let organisms = match cytokern_io::load_organisms(&db_path, "id") {
         Ok(list) => list,
         Err(err) => {
             eprintln!("Gagal memuat organisme: {err}");
             return ExitCode::FAILURE;
         }
     };
-    let reactions = match cytokern_io::load_reactions(&args.db_path, "id") {
+    let reactions = match cytokern_io::load_reactions(&db_path, "id") {
         Ok(list) => list,
         Err(err) => {
             eprintln!("Gagal memuat reaksi: {err}");
             return ExitCode::FAILURE;
         }
     };
-    let interactions = match cytokern_io::load_interactions(&args.db_path, "id") {
+    let interactions = match cytokern_io::load_interactions(&db_path, "id") {
         Ok(list) => list,
         Err(err) => {
             eprintln!("Gagal memuat interaksi: {err}");
@@ -478,13 +830,13 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         },
-        None => select_default_organism(&args.db_path, &organisms),
+        None => select_default_organism(&db_path, &organisms),
     };
 
     let (resolved_include_ids, missing_includes) = if args.includes.is_empty() {
         (Vec::new(), Vec::new())
     } else {
-        match cytokern_io::resolve_substance_ids(&args.db_path, &args.includes) {
+        match cytokern_io::resolve_substance_ids(&db_path, &args.includes) {
             Ok(pair) => pair,
             Err(err) => {
                 eprintln!("Gagal meresolusi --include: {err}");
@@ -497,7 +849,7 @@ fn main() -> ExitCode {
     }
 
     let (substances, id_to_index, active_mode) = if args.all_substances {
-        let all = match cytokern_io::load_substances(&args.db_path, "id") {
+        let all = match cytokern_io::load_substances(&db_path, "id") {
             Ok(list) => list,
             Err(err) => {
                 eprintln!("Gagal memuat katalog senyawa: {err}");
@@ -514,7 +866,7 @@ fn main() -> ExitCode {
         let mut active_ids = BTreeSet::new();
         if args.include_reactions {
             let org_filter = selected_org.map(|o| o.organism_id.as_str());
-            match cytokern_io::load_reaction_participant_ids(&args.db_path, org_filter) {
+            match cytokern_io::load_reaction_participant_ids(&db_path, org_filter) {
                 Ok(ids) => active_ids.extend(ids),
                 Err(err) => {
                     eprintln!("Gagal mengambil partisipan reaksi: {err}");
@@ -533,17 +885,14 @@ fn main() -> ExitCode {
             }
             (Vec::new(), BTreeMap::new(), "organisme belum punya reaksi")
         } else {
-            let active_set = match cytokern_io::load_active_substances_by_ids(
-                &args.db_path,
-                "id",
-                &active_ids,
-            ) {
-                Ok(set) => set,
-                Err(err) => {
-                    eprintln!("Gagal memuat active substance set: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
+            let active_set =
+                match cytokern_io::load_active_substances_by_ids(&db_path, "id", &active_ids) {
+                    Ok(set) => set,
+                    Err(err) => {
+                        eprintln!("Gagal memuat active substance set: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                };
             let mode = if args.include_reactions {
                 "partisipan reaksi + --include"
             } else {
@@ -586,7 +935,7 @@ fn main() -> ExitCode {
 
     let ph_check = compute_ph(1e-4).unwrap_or(f64::NAN);
     println!("Cytokern CLI OK");
-    println!("Database       : {}", args.db_path.display());
+    println!("Database       : {}", db_path.display());
     println!("Schema version : {}", summary.schema_version);
     println!(
         "Katalog        : {} organisme, {} senyawa, {} protein, {} gen, {} interaksi",
@@ -621,10 +970,10 @@ fn main() -> ExitCode {
             }
         };
 
-        let mut initial_moles = Vec::with_capacity(substances.len());
-        for i in 0..substances.len() {
+        let mut initial_moles = vec![0.0_f64; substances.len()];
+        for (i, slot) in initial_moles.iter_mut().enumerate() {
             let _ = grid.set(i, center.0, center.1, 10.0);
-            initial_moles.push(grid.total_moles(i).unwrap_or(0.0));
+            *slot = grid.total_moles(i).unwrap_or(0.0);
         }
 
         let dt_s = 0.2;
@@ -640,11 +989,10 @@ fn main() -> ExitCode {
             }
         }
 
-        let max_rel_err = substances
+        let max_rel_err = initial_moles
             .iter()
             .enumerate()
-            .map(|(i, _)| {
-                let before = initial_moles[i];
+            .map(|(i, &before)| {
                 if before == 0.0 {
                     return 0.0;
                 }
@@ -795,12 +1143,7 @@ fn main() -> ExitCode {
     }
 
     report_organism_comparison(&organisms, temp_k);
-    report_selectivity_audit(
-        &args.db_path,
-        &interactions,
-        &organisms,
-        &resolved_include_ids,
-    );
+    report_selectivity_audit(&db_path, &interactions, &organisms, &resolved_include_ids);
 
     let name_map: BTreeMap<&str, &str> = substances
         .iter()

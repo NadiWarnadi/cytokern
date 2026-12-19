@@ -8,3 +8,5 @@ description = "SQLite snapshot loader and data exporters for Cytokern"
 
 [dependencies]
 rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde = { version = "1.0.230", features = ["derive"] }
+toml = "1.2.3"

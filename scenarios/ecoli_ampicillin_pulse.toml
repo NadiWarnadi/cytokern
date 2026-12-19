@@ -1,0 +1,32 @@
+[simulation]
+name = "ecoli_ampicillin_pulse"
+organism_id = "tax:511145"
+db_path = "data/cytokern.db"
+output_csv = "out/ecoli_ampicillin_pulse.csv"
+lang = "id"
+seed = 42
+total_time_s = 10.0
+dt_s = 0.2
+include_reactions = true
+temperature_k = 310.15
+ph = 7.0
+internal_conc_mol_m3 = 300.0
+external_conc_mol_m3 = 290.0
+noise_rel_amplitude = 0.01
+sample_every_ticks = 1
+
+[grid]
+width = 32
+height = 32
+domain_width_m = 500e-6
+depth_m = 10e-6
+
+[[substances]]
+query = "ampisilin"
+initial_conc_mol_m3 = 0.05
+placement = "border"
+
+[[substances]]
+query = "caffeine"
+initial_conc_mol_m3 = 10.0
+placement = "center"

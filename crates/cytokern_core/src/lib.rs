@@ -7,12 +7,14 @@ use std::f64::consts::PI;
 pub mod diffusion;
 pub use diffusion::{DiffusionError, DiffusionGrid};
 pub mod biology;
+pub mod rng;
 pub mod stoichiometry;
 pub use biology::{
     InteractionKind, MembraneContext, ModifierEffect, OsmoticStatus, ReactionKinetics,
     SubstanceProps, WallClass, compute_gibbs_delta_g, estimate_membrane_permeability_m_s,
     evaluate_osmotic_status, passive_membrane_flux_mol_s, ph_activity_factor, temp_activity_factor,
 };
+pub use rng::SeededRng;
 
 pub use stoichiometry::{StoichError, StoichReaction, StoichTerm, StoichiometryMatrix};
 

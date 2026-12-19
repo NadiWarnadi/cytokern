@@ -5,6 +5,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Duration;
+pub mod scenario;
+pub use scenario::{
+    GridSection, Placement, ScenarioConfig, SimulationSection, SubstanceSpec, load_scenario,
+    parse_scenario_str,
+};
 
 use rusqlite::{Connection, Error, Result, Row};
 
